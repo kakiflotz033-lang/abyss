@@ -1,11 +1,10 @@
-# ABYSS - an eye that follows your mouse. Run it from any Windows CMD with:
-#   powershell -c "irm <raw url of this file> | iex"
-$abyss = {
-    Write-Host ''; Write-Host '  summoning the abyss...' -ForegroundColor DarkRed # compiling takes a few seconds
-    if (-not ('Abyss' -as [type])) { Add-Type -IgnoreWarnings -TypeDefinition @'
+# ABYSS - an eye that follows your mouse, right inside your CMD, PowerShell or Windows Terminal tab.
+Write-Host ''; Write-Host '  summoning the abyss...' -ForegroundColor DarkRed # compiling takes a few seconds
+Add-Type -IgnoreWarnings -TypeDefinition @'
 // ABYSS - a cursor-tracking eye for the Windows console.
 // Build: C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /optimize /codepage:65001 ABYSS.cs
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -23,6 +22,21 @@ public static class Abyss
     [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+    [DllImport("kernel32.dll")] static extern bool GetNumberOfConsoleInputEvents(IntPtr h, out uint n);
+    [DllImport("kernel32.dll", EntryPoint = "ReadConsoleInputW")] static extern bool ReadConsoleInput(IntPtr h, out INPUT r, uint len, out uint read);
+    [StructLayout(LayoutKind.Explicit, Size = 20)]
+    struct INPUT // INPUT_RECORD: key fields and mouse fields overlap
+    {
+        [FieldOffset(0)] public ushort Type;
+        [FieldOffset(4)] public int KeyDown;
+        [FieldOffset(10)] public ushort Vk;
+        [FieldOffset(14)] public ushort Char;
+        [FieldOffset(16)] public uint Ctrl;
+        [FieldOffset(4)] public short MouseX;
+        [FieldOffset(6)] public short MouseY;
+        [FieldOffset(8)] public uint Buttons;
+    }
     struct POINT { public int X, Y; }
     struct RECT { public int L, T, R, B; }
 
@@ -44,17 +58,16 @@ public static class Abyss
 
     // --inplace: run inside someone's existing console (the web script) without wiping their scrollback.
     static bool inPlace;
+    // Windows Terminal gives no usable window handle; there the mouse comes from console input events instead.
+    static bool classic;
     static Encoding enc0;
+    static string title0;
+    static readonly Queue<ConsoleKeyInfo> keys = new Queue<ConsoleKeyInfo>();
+    static int evX = -1, evY = -1; static bool evDown;
 
     public static int Main(string[] args)
     {
         inPlace = Array.IndexOf(args, "--inplace") >= 0;
-        // Windows Terminal hides the real window handle, so mouse mapping needs classic conhost.
-        if (!inPlace && Environment.GetEnvironmentVariable("WT_SESSION") != null && Array.IndexOf(args, "--child") < 0)
-        {
-            try { Process.Start("conhost.exe", "\"" + Process.GetCurrentProcess().MainModule.FileName + "\" --child"); return 0; }
-            catch { }
-        }
         Setup();
         try
         {
@@ -72,12 +85,16 @@ public static class Abyss
     {
         hIn = GetStdHandle(-10); hOut = GetStdHandle(-11); hwnd = GetConsoleWindow();
         GetConsoleMode(hIn, out inMode0); GetConsoleMode(hOut, out outMode0);
+        var cls = new StringBuilder(64); GetClassName(hwnd, cls, 64);
+        classic = cls.ToString() == "ConsoleWindowClass";
+        if (!classic) inPlace = true;
+        title0 = Console.Title;
         enc0 = Console.OutputEncoding;
         Console.OutputEncoding = Encoding.UTF8;
         Console.Title = "ABYSS";
         Console.TreatControlCAsInput = true;
         uint m; GetConsoleMode(hIn, out m);
-        SetConsoleMode(hIn, (m & ~0x40u) | 0x80u);   // QuickEdit off: a click must not freeze the animation
+        SetConsoleMode(hIn, (m & ~0x240u) | 0x90u); // mouse events on, QuickEdit off: a click must not freeze the animation
         SetConsoleMode(hOut, outMode0 | 0x4u | 0x1u); // VT sequences for 24-bit color
         if (!inPlace) try // in someone else's console, keep their window as it is; the eye adapts to any size
         {
@@ -102,6 +119,24 @@ public static class Abyss
         SetConsoleMode(hIn, inMode0); SetConsoleMode(hOut, outMode0);
         Console.CursorVisible = true;
         Console.OutputEncoding = enc0;
+        Console.Title = title0;
+    }
+
+    // Drains console input: remembers the mouse, queues key presses. (Console.KeyAvailable would throw mouse events away.)
+    static bool KeyReady()
+    {
+        uint n; INPUT e;
+        while (GetNumberOfConsoleInputEvents(hIn, out n) && n > 0 && ReadConsoleInput(hIn, out e, 1, out n))
+        {
+            if (e.Type == 2) { evX = e.MouseX; evY = e.MouseY; evDown = (e.Buttons & 1) != 0; }
+            else if (e.Type == 1 && e.KeyDown != 0 && e.Vk <= 255 && !(e.Vk >= 16 && e.Vk <= 20)) // 16-20: bare Shift, Ctrl, Alt...
+            {
+                bool ctrl = (e.Ctrl & 12) != 0;
+                char c = !ctrl && e.Vk >= 'A' && e.Vk <= 'Z' ? (char)e.Vk : (char)e.Char; // physical letter, so Y/N work on a Hebrew layout
+                keys.Enqueue(new ConsoleKeyInfo(c, (ConsoleKey)e.Vk, (e.Ctrl & 16) != 0, (e.Ctrl & 3) != 0, ctrl));
+            }
+        }
+        return keys.Count > 0;
     }
 
     static void Emit(string s) { byte[] b = Utf8.GetBytes(s); outS.Write(b, 0, b.Length); outS.Flush(); }
@@ -261,9 +296,9 @@ public static class Abyss
                 dW = W;
             }
 
-            while (Console.KeyAvailable)
+            while (KeyReady())
             {
-                var k = Console.ReadKey(true);
+                var k = keys.Dequeue();
                 if (IsCtrlC(k) || k.Key == ConsoleKey.Escape) return false;
                 if (t < PROMPT) { skip += PROMPT - t; t = PROMPT; continue; } // any key skips the intro
                 if (acceptAt >= 0) continue;
@@ -420,16 +455,20 @@ public static class Abyss
             EnsureSize();
             if (pix == null || PW != W || PH != H * 2) { PW = W; PH = H * 2; pix = new int[PW * PH]; }
 
-            while (Console.KeyAvailable)
+            while (KeyReady())
             {
-                var k = Console.ReadKey(true);
+                var k = keys.Dequeue();
                 if (closeAt < 0 && (k.Key == ConsoleKey.Escape || k.Key == ConsoleKey.Q || IsCtrlC(k))) closeAt = t;
             }
 
             // mouse in half-block pixel space (1 cell = 1 px wide, 2 px tall)
             double mx = PW / 2.0, my = PH / 2.0; int mcx = -1, mcy = -1; bool mouseIn = false;
             POINT pt; RECT rc;
-            if (hwnd != IntPtr.Zero && GetCursorPos(out pt) && ScreenToClient(hwnd, ref pt) && GetClientRect(hwnd, out rc) && rc.R > 0 && rc.B > 0)
+            if (!classic)
+            {
+                if (evX >= 0) { mcx = evX; mcy = evY; mx = mcx + 0.5; my = mcy * 2 + 1; mouseIn = mcx < W && mcy >= 0 && mcy < H; }
+            }
+            else if (GetCursorPos(out pt) && ScreenToClient(hwnd, ref pt) && GetClientRect(hwnd, out rc) && rc.R > 0 && rc.B > 0)
             {
                 double cw = rc.R / (double)W, chh = rc.B / (double)H;
                 mx = pt.X / cw; my = pt.Y / chh * 2;
@@ -439,7 +478,7 @@ public static class Abyss
             double moved = pmx >= 0 ? Math.Sqrt((mx - pmx) * (mx - pmx) + (my - pmy) * (my - pmy)) : 0;
             speed = speed * 0.85 + 0.15 * moved / dt;
             pmx = mx; pmy = my;
-            if (mouseIn && (GetAsyncKeyState(1) & 0x8000) != 0 && GetForegroundWindow() == hwnd) flinch = 1;
+            if (mouseIn && (classic ? (GetAsyncKeyState(1) & 0x8000) != 0 && GetForegroundWindow() == hwnd : evDown)) flinch = 1;
             flinch = Math.Max(0, flinch - dt * 2.5);
 
             // mood: fast motion enrages it, stillness puts it to sleep, motion snaps it awake
@@ -662,7 +701,7 @@ public static class Abyss
         while (true)
         {
             double t = sw.Elapsed.TotalSeconds; if (t > done + hold) return;
-            while (Console.KeyAvailable) Console.ReadKey(true);
+            while (KeyReady()) keys.Clear();
             EnsureSize(); Clear();
             int budget = (int)(t * 32), top = (H - lines.Length) / 2;
             double fade = 1 - Clamp01((t - done - hold + 0.5) / 0.5);
@@ -679,12 +718,5 @@ public static class Abyss
     }
 }
 
-'@ }
-    [void][Abyss]::Main(@('--inplace'))
-}
-if ($env:WT_SESSION) {
-    # Windows Terminal hides the window handle the eye needs for mouse tracking, so run it in a classic console
-    $f = Join-Path $env:TEMP 'abyss.ps1'
-    Set-Content $f $abyss.ToString() -Encoding utf8
-    Start-Process conhost.exe "powershell -NoProfile -ExecutionPolicy Bypass -File `"$f`""
-} else { & $abyss }
+'@
+[void][Abyss]::Main(@('--inplace'))
