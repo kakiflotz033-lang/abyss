@@ -1,0 +1,522 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ABYSS</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas { display: block; }
+  body.eye { cursor: none; }
+</style>
+</head>
+<body>
+<canvas id="screen" aria-label="ABYSS: an animated eye that follows your mouse. Type Y or N and press Enter."></canvas>
+<script>
+"use strict";
+// Same engine as ABYSS.exe: a grid of console cells, 42 rows tall and as wide as the window's shape allows,
+// so the picture always fills the screen. The eye is drawn with half-block pixels (2 per cell).
+const H = 42, PH = H * 2;
+let W = 0, PW = 0, ch, fg, bg;
+
+// ---------- color / math ----------
+const Cl = v => v < 0 ? 0 : v > 255 ? 255 : v | 0;
+const C = (r, g, b) => (Cl(r) << 16) | (Cl(g) << 8) | Cl(b);
+const Clamp01 = v => v < 0 ? 0 : v > 1 ? 1 : v;
+const Ease = t => t * t * (3 - 2 * t);
+const Smooth = (a, b, v) => Ease(Clamp01((v - a) / (b - a)));
+function Lerp(c1, c2, t) {
+  t = Clamp01(t);
+  return C(((c1 >> 16) & 255) + (((c2 >> 16) & 255) - ((c1 >> 16) & 255)) * t,
+           ((c1 >> 8) & 255) + (((c2 >> 8) & 255) - ((c1 >> 8) & 255)) * t,
+           (c1 & 255) + ((c2 & 255) - (c1 & 255)) * t);
+}
+const Scale = (c, k) => C(((c >> 16) & 255) * k, ((c >> 8) & 255) * k, (c & 255) * k);
+// Final color grade applied to everything on screen. One place controls the whole mood.
+function Grade(c) {
+  const r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255, l = 0.3 * r + 0.59 * g + 0.11 * b, SAT = 0.9, DARK = 0.88;
+  return C((l + (r - l) * SAT) * DARK, (l + (g - l) * SAT) * DARK, (l + (b - l) * SAT) * DARK);
+}
+function Hash(x, y) {
+  let h = (Math.imul(x, 374761393) + Math.imul(y, 668265263)) >>> 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177) >>> 0;
+  h = (h ^ (h >>> 16)) >>> 0;
+  return h / 4294967295;
+}
+function Noise(x, y) {
+  const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi;
+  const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+  const a = Hash(xi, yi), b = Hash(xi + 1, yi), c = Hash(xi, yi + 1), d = Hash(xi + 1, yi + 1);
+  return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+}
+const rnd = n => (Math.random() * n) | 0;
+
+const RED = C(235, 25, 50), WHITE = C(240, 238, 250), BLUE = C(30, 95, 255), DIM = C(110, 110, 125), BLOOD = C(150, 10, 30);
+const NOISE = "█▓▒░#%&@$*+=-:";
+
+function Clear() { ch.fill(" "); fg.fill(WHITE); bg.fill(0); }
+function Put(x, y, s, f, b) {
+  if (y < 0 || y >= H) return;
+  for (let k = 0; k < s.length; k++) {
+    const xx = x + k; if (xx < 0 || xx >= W) continue;
+    const i = y * W + xx; ch[i] = s[k]; fg[i] = f; if (b >= 0) bg[i] = b;
+  }
+}
+
+// ---------- input ----------
+const keys = [];
+const mouse = { x: -1, y: -1, inside: false, down: false };
+addEventListener("keydown", e => { keys.push(e.key); if (e.key === "Backspace" || e.key === " ") e.preventDefault(); });
+addEventListener("mousemove", e => {
+  const r = canvas.getBoundingClientRect();
+  mouse.x = (e.clientX - r.left) / r.width * W; mouse.y = (e.clientY - r.top) / r.height * H;
+  mouse.inside = mouse.x >= 0 && mouse.y >= 0 && mouse.x < W && mouse.y < H;
+});
+addEventListener("mousedown", () => { mouse.down = true; });
+addEventListener("mouseup", () => { mouse.down = false; });
+
+// ---------- big title font ----------
+const GLYPHS = {
+  A: [" █████╗ ", "██╔══██╗", "███████║", "██╔══██║", "██║  ██║", "╚═╝  ╚═╝"],
+  B: ["██████╗ ", "██╔══██╗", "██████╔╝", "██╔══██╗", "██████╔╝", "╚═════╝ "],
+  Y: ["██╗   ██╗", "╚██╗ ██╔╝", " ╚████╔╝ ", "  ╚██╔╝  ", "   ██║   ", "   ╚═╝   "],
+  S: ["███████╗", "██╔════╝", "███████╗", "╚════██║", "███████║", "╚══════╝"],
+};
+const BuildTitle = word => [0, 1, 2, 3, 4, 5].map(r => [...word].map(c => GLYPHS[c][r] + " ").join(""));
+function TitleColor(g, row, t, solid) {
+  let c = g < 0.5 ? Lerp(RED, WHITE, g * 2) : Lerp(WHITE, BLUE, (g - 0.5) * 2);
+  const s = (t * 0.55) % 1.8 - 0.4, d = g - s;
+  c = Lerp(c, C(255, 255, 255), Math.exp(-d * d * 60) * 0.35); // slow sweeping shine
+  c = Scale(c, 1 - row * 0.05);
+  return solid ? c : Scale(c, 0.4);
+}
+
+// ---------- intro + Y/N prompt ----------
+function IntroScene() {
+  const title = BuildTitle("ABYSS"), tw = title[0].length;
+  const boot = [
+    "> establishing neural link .............. [ OK ]",
+    "> bypassing retinal firewall ............ [ OK ]",
+    "> loading ABYSS.core .................... [ OK ]",
+    "> calibrating iris to your cursor ....... [ OK ]",
+    "> WARNING: IT CAN SEE YOU NOW",
+  ];
+  const sub = "S T A R E   L O N G   E N O U G H   A N D   I T   S T A R E S   B A C K";
+  const ask = "   AWAKEN THE EYE ?        [Y] YES        [N] NO   ";
+  const TITLE = 3.0, SUB = 4.3, PROMPT = 5.4;
+  let skip = 0, errT = -10, acceptAt = -1, input = "", err = "", answer = false;
+  let dropY = [], dropV = [];
+
+  return function update(t, dt) {
+    t += skip;
+    if (dropY.length !== W) {
+      dropY = []; dropV = [];
+      for (let i = 0; i < W; i++) { dropY[i] = -Math.random() * H * 1.5; dropV[i] = 5 + Math.random() * 12; }
+    }
+    while (keys.length) {
+      const k = keys.shift();
+      if (k === "Escape") return GoodbyeScene();
+      if (t < PROMPT) { skip += PROMPT - t; t = PROMPT; continue; } // any key skips the intro
+      if (acceptAt >= 0) continue;
+      if (k === "Enter") {
+        const a = input.trim().toUpperCase();
+        if (a === "Y" || a === "YES") { answer = true; acceptAt = t; }
+        else if (a === "N" || a === "NO") { answer = false; acceptAt = t; }
+        else { err = a.length === 0 ? "SAY SOMETHING.  Y  OR  N." : "ONLY  Y  OR  N ,  MORTAL."; errT = t; input = ""; }
+      }
+      else if (k === "Backspace") input = input.slice(0, -1);
+      else if (k.length === 1 && input.length < 6) input += k.toUpperCase();
+    }
+    if (acceptAt >= 0 && t - acceptAt > 1.0) return answer ? EyeScene() : GoodbyeScene();
+
+    Clear();
+    // sparse falling glyph rain behind everything
+    for (let x = 0; x < W; x++) {
+      if (Hash(x, 99) > 0.18) continue;
+      dropY[x] += dropV[x] * dt;
+      if (dropY[x] - 12 > H) { dropY[x] = -Math.random() * 10; dropV[x] = 5 + Math.random() * 12; }
+      const blue = Hash(x, 7) < 0.3;
+      for (let k = 0; k < 12; k++) {
+        const yy = Math.trunc(dropY[x]) - k; if (yy < 0 || yy >= H) continue;
+        const it = Math.pow(1 - k / 12, 2) * 0.33;
+        let c = k === 0 ? (blue ? C(90, 130, 255) : C(220, 40, 70)) : (blue ? C(20 * it * 3, 50 * it * 3, 200 * it * 3) : C(200 * it * 3, 10 * it * 3, 35 * it * 3));
+        if (k === 0) c = Scale(c, 0.6);
+        Put(x, yy, NOISE[((Hash(x * 31 + yy, (t * 9) | 0) * NOISE.length) | 0) % NOISE.length], c, -1);
+      }
+    }
+
+    const top = Math.max(1, ((H - 19) / 2) | 0);
+    if (t < 2.7) {
+      const bx = ((W - boot[0].length) / 2) | 0;
+      for (let i = 0; i < boot.length; i++) {
+        const st = 0.1 + 0.42 * i; if (t < st) break;
+        const n = Math.min(boot[i].length, ((t - st) * 120) | 0), s = boot[i].slice(0, n);
+        const col = i === boot.length - 1 ? (((t * 6) | 0) % 2 === 0 ? RED : BLOOD) : DIM;
+        Put(bx, top + 3 + i * 2, s.padEnd(boot[i].length), col, 0);
+        const ok = s.indexOf("OK");
+        if (ok >= 0) Put(bx + ok, top + 3 + i * 2, "OK", BLUE, 0);
+      }
+      const p = Clamp01(t / 2.4), bw = boot[0].length - 7, fill = (p * bw) | 0;
+      Put(bx, top + 14, "[", DIM, 0); Put(bx + bw + 1, top + 14, "]", DIM, 0);
+      for (let i = 0; i < bw; i++) Put(bx + 1 + i, top + 14, i < fill ? "█" : "░", i < fill ? Lerp(RED, BLUE, i / bw) : C(40, 30, 45), 0);
+      Put(bx + bw + 3, top + 14, String((p * 100) | 0).padStart(3) + "%", WHITE, 0);
+    } else if (t >= TITLE) {
+      // title: letters fade in left to right, then a slow shine
+      const tx = ((W - tw) / 2) | 0;
+      for (let r = 0; r < 6; r++)
+        for (let j = 0; j < tw; j++) {
+          const c = title[r][j]; if (c === " ") continue;
+          const reveal = TITLE + j / tw * 0.9 + Hash(j, r) * 0.3;
+          if (t < reveal - 0.45) continue;
+          let col = TitleColor(j / (tw - 1), r, t, c === "█");
+          if (t < reveal) col = Scale(col, Clamp01(1 - (reveal - t) / 0.45));
+          Put(tx + j, top + r, c, col, 0);
+        }
+      if (t > SUB) {
+        const n = Math.min(sub.length, ((t - SUB) * 45) | 0);
+        Put(((W - sub.length) / 2) | 0, top + 8, sub.slice(0, n).padEnd(sub.length), C(170, 170, 190), 0);
+      }
+      if (t > PROMPT) {
+        const bx = ((W - ask.length - 2) / 2) | 0, by = top + 11;
+        const border = Lerp(BLOOD, RED, 0.5 + 0.5 * Math.sin(t * 4));
+        Put(bx, by, "╔" + "═".repeat(ask.length) + "╗", border, 0);
+        Put(bx, by + 1, "║" + " ".repeat(ask.length) + "║", border, 0);
+        Put(bx, by + 2, "╚" + "═".repeat(ask.length) + "╝", border, 0);
+        Put(bx + 1, by + 1, ask, WHITE, 0);
+        Put(bx + 1 + ask.indexOf("[Y]"), by + 1, "[Y] YES", C(80, 150, 255), 0);
+        Put(bx + 1 + ask.indexOf("[N]"), by + 1, "[N] NO", C(240, 45, 65), 0);
+        const iy = by + 4, ix = bx + 2;
+        if (acceptAt >= 0) {
+          const msg = answer ? "ACCESS GRANTED.  OPENING THE EYE..." : "...";
+          Put(ix, iy, "» " + msg, ((t * 10) | 0) % 2 === 0 ? WHITE : (answer ? RED : DIM), 0);
+        } else {
+          Put(ix, iy, "» ", RED, 0);
+          Put(ix + 2, iy, input, WHITE, 0);
+          if (((t * 2.5) | 0) % 2 === 0) Put(ix + 2 + input.length, iy, "█", RED, 0);
+          Put(ix, iy + 2, "type  Y  or  N  and press  ENTER", C(80, 80, 95), 0);
+          if (t - errT < 1.6) Put(ix, iy + 3, err, ((t * 8) | 0) % 2 === 0 ? RED : WHITE, 0);
+        }
+      }
+    }
+    if (acceptAt >= 0) { // fade to black
+      const a = Clamp01((t - acceptAt) / 1.0);
+      for (let i = 0; i < fg.length; i++) { fg[i] = Scale(fg[i], 1 - a); bg[i] = Scale(bg[i], 1 - a); }
+    }
+  };
+}
+
+// ---------- the eye ----------
+function IrisRamp(u) {
+  if (u < 0.16) return Lerp(C(255, 70, 40), C(210, 15, 55), u / 0.16);
+  if (u < 0.30) return Lerp(C(210, 15, 55), C(70, 150, 255), (u - 0.16) / 0.14);
+  if (u < 0.68) return Lerp(C(70, 150, 255), C(20, 55, 190), (u - 0.30) / 0.38);
+  if (u < 0.88) return Lerp(C(20, 55, 190), C(8, 16, 80), (u - 0.68) / 0.20);
+  return Lerp(C(8, 16, 80), C(2, 2, 14), (u - 0.88) / 0.12);
+}
+const WHISPERS = ["I SEE YOU", "DON'T LOOK AWAY", "IT IS ALREADY INSIDE", "YOU CAN'T LEAVE", "STAY", "WE ARE WATCHING", "CLOSER", "IT KNOWS YOUR NAME"];
+
+// A curved hair from (x,y): direction ang, bending by curl along its length.
+function Lash(pix, x, y, ang, len, curl) {
+  const steps = Math.max(2, (len * 2) | 0);
+  for (let k = 0; k <= steps; k++) {
+    const s = k / steps, a = ang + curl * s;
+    x += Math.cos(a) * len / steps; y += Math.sin(a) * len / steps;
+    const ix = x | 0, iy = y | 0;
+    if (x < 0 || y < 0 || ix >= PW || iy >= PH) continue;
+    pix[iy * PW + ix] = Lerp(pix[iy * PW + ix], C(8, 2, 5), 0.95 - 0.45 * s);
+  }
+}
+
+function EyeScene() {
+  document.body.classList.add("eye");
+  let pix = new Int32Array(PW * PH);
+  let lookX = 0, lookY = 0, pupil = 0.62, nextBlink = 3.8, blinkStart = -10;
+  let pmx = -1, pmy = -1, speed = 0, flinch = 0, closeAt = -1;
+  let sacX = 0, sacY = 0, nextSac = 0.5, anger = 0, idle = 0, sleep = 0;
+  let nextWhisper = 6, whisperT = -100, whisper = null, wx = 0, wy = 0;
+  let nextTear = 7, tearT = -100, tearX = 0, tearY = 0;
+
+  return function update(t, dt) {
+    if (pix.length !== PW * PH) pix = new Int32Array(PW * PH);
+    while (keys.length) {
+      const k = keys.shift();
+      if (closeAt < 0 && (k === "Escape" || k === "q" || k === "Q")) closeAt = t;
+    }
+
+    // mouse in half-block pixel space (1 cell = 1 px wide, 2 px tall)
+    const has = mouse.x >= 0 || mouse.y >= 0;
+    const mx = has ? mouse.x : PW / 2, my = has ? mouse.y * 2 : PH / 2;
+    const mcx = Math.floor(mouse.x), mcy = Math.floor(mouse.y);
+    const moved = pmx >= 0 ? Math.hypot(mx - pmx, my - pmy) : 0;
+    speed = speed * 0.85 + 0.15 * moved / dt;
+    pmx = mx; pmy = my;
+    if (mouse.inside && mouse.down) flinch = 1;
+    flinch = Math.max(0, flinch - dt * 2.5);
+
+    // mood: fast motion enrages it, stillness puts it to sleep, motion snaps it awake
+    anger = speed > 700 ? Math.min(1, anger + dt * 1.5) : Math.max(0, anger - dt / 3);
+    idle = moved > 0.3 ? 0 : idle + dt;
+    if (idle > 5 && closeAt < 0) sleep = Math.min(1, sleep + dt / 3);
+    else if (sleep > 0) { if (sleep > 0.5) { flinch = 1; anger = Math.max(anger, 0.35); } sleep = Math.max(0, sleep - dt / 0.12); }
+
+    // geometry
+    const b = Math.min(PW * 0.43, (PH - 10) / 1.9 * 2.1) / 2.1, a = b * 2.1;
+    const cx = PW / 2, cy = PH / 2 + b * 0.07, r = b * 0.82, offX = a * 0.5, offY = b * 0.3;
+
+    // gaze follows the cursor
+    const dx = mx - cx, dy = my - cy, dist = Math.hypot(dx, dy) + 1e-6, s = Math.min(1, dist / (a * 0.85));
+    if (t > nextSac) { sacX = (Math.random() - 0.5) * a * 0.025; sacY = (Math.random() - 0.5) * b * 0.04; nextSac = t + 0.3 + Math.random() * 0.9; }
+    const kk = 1 - Math.pow(0.0005, dt);
+    lookX += (dx / dist * s * offX + sacX - lookX) * kk;
+    lookY += (dy / dist * s * offY + sacY - lookY) * kk;
+
+    // pupil: wide on wake, dilates with motion, narrows when stared at, clicked or angry
+    const ix = cx + lookX, iy = cy + lookY;
+    const near = Math.hypot(mx - ix, my - iy) < r * 1.2;
+    let target = 0.36 + 0.16 * Math.min(1, speed / 600) - (near ? 0.14 : 0) - 0.2 * flinch - 0.18 * anger + 0.025 * Math.sin(t * 2.1);
+    if (t < 1.8) target = 0.62 - 0.26 * Clamp01((t - 0.8) / 1.0);
+    pupil += (target - pupil) * (1 - Math.pow(0.02, dt));
+    pupil = Math.max(0.12, Math.min(0.7, pupil));
+
+    // lids
+    let open = Ease(Clamp01((t - 0.25) / 1.2));
+    if (t > nextBlink) { if (sleep < 0.05) blinkStart = t; nextBlink = t + 2.8 + Math.random() * 4.5; }
+    const bt = (t - blinkStart) / 0.24;
+    if (bt >= 0 && bt < 1) open *= 1 - Math.sin(bt * Math.PI) * 0.97;
+    open *= 1 - Ease(sleep) * 0.98;
+    if (closeAt >= 0) {
+      const ct = (t - closeAt) / 0.7; open *= 1 - Ease(Clamp01(ct));
+      if (ct > 1.3) { document.body.classList.remove("eye"); return TypeOutScene(["THE ABYSS NEVER FORGETS YOU.", "", "connection severed."], [RED, 0, DIM], 1.6); }
+    }
+
+    const sq = 1 - 0.3 * Math.abs(lookX) / offX; // iris foreshortens when looking sideways
+    const glow = Math.max(open, 0.25);
+
+    for (let py = 0; py < PH; py++) {
+      const y = py + 0.5 - cy;
+      for (let px = 0; px < PW; px++) {
+        const x = px + 0.5 - cx, xn = x / a, yn = y / b;
+        const e = Math.sqrt(xn * xn + yn * yn * 1.1);
+
+        // background: domain-warped smoke, lit red by the eye
+        const warp = Noise(px * 0.02 + t * 0.03, py * 0.03) * 4;
+        let sm = Noise(px * 0.03 + warp + t * 0.07, py * 0.045 - t * 0.02) * 0.55
+               + Noise(px * 0.07 - t * 0.05, py * 0.09 + warp) * 0.3
+               + Noise(px * 0.15 + t * 0.1, py * 0.2) * 0.15;
+        sm = Smooth(0.3, 0.85, sm);
+        let R = 4 + 40 * sm, G = 3 + 30 * sm, B = 7 + 46 * sm;
+        if (e > 0.9) { const au = Math.exp(-(e - 0.9) * 2.5) * glow * (0.4 + 0.8 * sm); R += (130 + 90 * anger) * au; G += 5 * au; B += 18 * au; }
+        let col = C(R, G, B);
+
+        if (Math.abs(xn) < 1) {
+          const f = Math.pow(1 - xn * xn, 0.78);
+          const dUp = y + b * f * open, dLo = b * 0.86 * f * open - y, ed = Math.min(dUp, dLo);
+          if (ed > 0) {
+            // sclera with crawling, throbbing veins
+            let c = Lerp(C(60, 5, 15), C(235, 228, 232), Math.pow(Clamp01(ed / (b * 0.42)), 0.55));
+            c = Lerp(c, C(225, 120, 120), anger * 0.3);
+            const wv = Noise(px * 0.05 + t * 0.25, py * 0.05) * 1.5;
+            const vn = Noise(px * 0.11 + 3.1 + wv, py * 0.11 + t * 0.05) * 0.6 + Noise(px * 0.27 - wv * 0.5, py * 0.27 + 9.7 + t * 0.1) * 0.4;
+            const thr = 0.84 - 0.1 * anger;
+            const vein = Smooth(thr, thr + 0.12, 1 - Math.abs(2 * vn - 1)) * (0.25 + 0.75 * Math.abs(xn) + 0.4 * anger);
+            const throb = 0.7 + 0.3 * Math.sin(t * 4 - Math.abs(xn) * 6);
+            c = Lerp(c, C(210, 0, 22), vein * 0.95 * throb);
+
+            const rx = (x - lookX) / sq, ry = y - lookY, d = Math.hypot(rx, ry);
+            if (d < r) {
+              const tt = d / r; let ic;
+              if (tt < pupil) {
+                const rim = Clamp01((tt - (pupil - 0.07)) / 0.07);
+                ic = Lerp(C(3, 0, 5), C(170, 0, 35), rim * rim * 0.8);
+              } else {
+                const u = (tt - pupil) / (1 - pupil), th = Math.atan2(ry, rx), co = Math.cos(th), si = Math.sin(th);
+                const fib = 0.5 + 0.5 * Math.sin(th * 36 + 5 * Noise(co * 2.2 + u * 2.5 + 10, si * 2.2 + t * 0.12));
+                const fib2 = Noise(co * 8 + 40 + u * 1.5, si * 8 - u * 2);
+                const br = 0.5 + 0.62 * fib * (0.55 + 0.45 * fib2);
+                ic = Scale(IrisRamp(u), br);
+                if (anger > 0) ic = Lerp(ic, Scale(Lerp(C(255, 50, 30), C(70, 0, 12), u), br), anger * 0.8);
+              }
+              c = Lerp(c, ic, Clamp01((r - d) / 1.2));
+            }
+            c = Scale(c, (0.3 + 0.7 * Smooth(0, b * 0.38, dUp)) * (0.55 + 0.45 * Smooth(0, b * 0.15, dLo)));
+
+            const hx = x - lookX + r * 0.34, hy = y - lookY + r * 0.40;
+            const hx2 = x - lookX - r * 0.30, hy2 = y - lookY - r * 0.32;
+            const h = Math.max(Clamp01(1.4 - Math.hypot(hx, hy) / (r * 0.15)), 0.8 * Clamp01(1.3 - Math.hypot(hx2, hy2) / (r * 0.07)));
+            if (h > 0) c = Lerp(c, C(255, 255, 255), h);
+            col = c;
+          }
+          else if (ed > -1.8) col = Lerp(col, C(170, 0, 25), (1 + ed / 1.8) * 0.9); // lid edge
+        }
+        pix[py * PW + px] = col;
+      }
+    }
+
+    // lashes ride the lids
+    for (let i = 0; i < 20; i++) {
+      const xn = -0.85 + 1.7 * i / 19 + (Hash(i, 1) - 0.5) * 0.04, f = Math.pow(1 - xn * xn, 0.78);
+      Lash(pix, cx + xn * a, cy - b * f * open - 0.6, -Math.PI / 2 + xn * 1.2, b * (0.14 + 0.06 * Hash(i, 3)) * (1 - 0.5 * xn * xn) * (0.6 + 0.4 * open), xn * 0.9 + 0.2);
+    }
+    for (let i = 0; i < 10; i++) {
+      const xn = -0.7 + 1.4 * i / 9, f = Math.pow(1 - xn * xn, 0.78);
+      Lash(pix, cx + xn * a, cy + b * 0.86 * f * open + 0.6, Math.PI / 2 - xn * 1.0, b * 0.07 * (0.7 + 0.3 * Hash(i, 5)), -xn * 0.4);
+    }
+
+    // blood tear from the inner corner: swells, then runs down leaving a trail
+    if (t > nextTear && sleep < 0.2 && closeAt < 0 && t - tearT > 8) {
+      tearT = t; nextTear = t + 12 + Math.random() * 10;
+      tearX = cx - a * 0.9; tearY = cy + b * 0.86 * Math.pow(1 - 0.81, 0.78) + 0.5;
+    }
+    const te = t - tearT;
+    if (te < 8) {
+      const fall = te < 0.8 ? 0 : 9 * (te - 0.8) * (te - 0.8), dropY = tearY + fall;
+      const trail = Clamp01(1 - (te - 3) / 4);
+      for (let yy = tearY | 0; yy < (dropY | 0) && yy < PH; yy++) {
+        const xx = (tearX + Math.sin(yy * 0.3) * 0.6) | 0; if (yy < 0) continue;
+        for (let ox = -1; ox <= 1; ox++) { // dark edges, glossy core so it reads on the red glow
+          const x2 = xx + ox; if (x2 < 0 || x2 >= PW) continue;
+          pix[yy * PW + x2] = Lerp(pix[yy * PW + x2], ox === 0 ? C(235, 20, 35) : C(35, 0, 4), 0.9 * trail);
+        }
+      }
+      const rad = te < 0.8 ? 2.6 * te / 0.8 : 2.6;
+      const dxp = (tearX + Math.sin(dropY * 0.3) * 0.6) | 0;
+      for (let yy = (dropY - 3) | 0; yy <= ((dropY + 3) | 0); yy++)
+        for (let xx = dxp - 3; xx <= dxp + 3; xx++) {
+          if (xx < 0 || yy < 0 || xx >= PW || yy >= PH) continue;
+          const dd = Math.hypot(xx - dxp, yy - dropY);
+          if (dd < rad) pix[yy * PW + xx] = dd > rad - 1 ? C(35, 0, 4) : (xx === dxp - 1 && yy === (dropY | 0) - 1) ? C(255, 170, 170) : C(225, 10, 30);
+        }
+    }
+
+    // thin fog drifting over everything, the eye included
+    for (let py = 0; py < PH; py++)
+      for (let px = 0; px < PW; px++) {
+        const ff = Noise(px * 0.025 + t * 0.12, py * 0.05 + 3) * 0.6 + Noise(px * 0.06 + t * 0.18, py * 0.1 - t * 0.03) * 0.4;
+        const dens = Smooth(0.55, 0.9, ff) * 0.55;
+        if (dens > 0) pix[py * PW + px] = Lerp(pix[py * PW + px], C(42, 36, 46), dens);
+      }
+
+    if (t < 1.0) { const fi = Ease(t); for (let i = 0; i < pix.length; i++) pix[i] = Scale(pix[i], fi); } // fade in from black
+
+    // two pixels per cell via the upper-half block
+    for (let y = 0; y < H; y++)
+      for (let x = 0; x < W; x++) {
+        const tp = pix[(2 * y) * PW + x], bp = pix[(2 * y + 1) * PW + x], i = y * W + x;
+        if (tp === bp) { ch[i] = " "; bg[i] = tp; } else { ch[i] = "▀"; fg[i] = tp; bg[i] = bp; }
+      }
+
+    // whispers surface in the smoke above or below the eye
+    if (whisper === null && t > nextWhisper && closeAt < 0) {
+      whisper = [...WHISPERS[rnd(WHISPERS.length)]].join(" ");
+      const topMax = ((cy - b * 1.35) / 2) | 0, botMin = (((cy + b * 1.2) / 2) | 0) + 1;
+      const up = (rnd(2) === 0 && topMax > 2) || botMin > H - 3;
+      wy = up ? 2 + rnd(Math.max(1, topMax - 1)) : botMin + rnd(Math.max(1, H - 3 - botMin));
+      wx = 2 + rnd(Math.max(1, W - whisper.length - 4));
+      whisperT = t;
+    }
+    if (whisper !== null) {
+      const wa = (t - whisperT) / 4.0;
+      if (wa >= 1) { whisper = null; nextWhisper = t + 6 + Math.random() * 6; }
+      else {
+        const alpha = Math.sin(wa * Math.PI);
+        for (let k = 0; k < whisper.length; k++) {
+          const x = wx + k; if (x < 0 || x >= W || wy < 1 || wy >= H - 1 || whisper[k] === " ") continue;
+          const i = wy * W + x;
+          ch[i] = whisper[k]; fg[i] = Lerp(bg[i], C(220, 25, 40), alpha * (0.8 + 0.2 * Hash(k, (t * 10) | 0)));
+        }
+      }
+    }
+
+    // HUD
+    const hudBg = C(10, 0, 6);
+    const state = sleep > 0.5 ? "DORMANT" : anger > 0.4 ? "ENRAGED" : near ? "LOCKED ON" : "SEARCHING";
+    const pad3 = v => String(Math.max(0, v)).padStart(3, "0");
+    Put(0, 0, " ".repeat(W), RED, hudBg);
+    Put(0, H - 1, " ".repeat(W), RED, hudBg);
+    Put(1, 0, "● ABYSS  //  IT STARES BACK", RED, hudBg);
+    const subj = "SUBJECT ACQUIRED ●";
+    Put(W - subj.length - 2, 0, subj, ((t * 2) | 0) % 2 === 0 ? C(80, 150, 255) : C(30, 50, 120), hudBg);
+    Put(1, H - 1, "TRACKING » X:" + pad3(mcx) + " Y:" + pad3(mcy) + "  │  PUPIL " + String(Math.round(pupil * 100)).padStart(2, "0") + "%  │  ", C(80, 150, 255), hudBg);
+    Put(42, H - 1, state, anger > 0.4 ? RED : C(80, 150, 255), hudBg);
+    Put(W - 22, H - 1, "[ESC] SEAL THE EYE", C(170, 170, 185), hudBg);
+    if (mouse.inside && mcy > 0 && mcy < H - 1) Put(mcx, mcy, "┼", near ? C(255, 255, 255) : C(255, 40, 60), -1);
+  };
+}
+
+// ---------- centered typed message, then back to the start ----------
+function TypeOutScene(lines, cols, hold) {
+  const total = lines.reduce((n, l) => n + l.length, 0), done = total / 32;
+  return function update(t) {
+    keys.length = 0;
+    if (t > done + hold) return IntroScene();
+    Clear();
+    let budget = (t * 32) | 0; const top = ((H - lines.length) / 2) | 0;
+    const fade = 1 - Clamp01((t - done - hold + 0.5) / 0.5);
+    for (let i = 0; i < lines.length; i++) {
+      const n = Math.min(lines[i].length, budget); budget -= lines[i].length; if (n <= 0) break;
+      const x = ((W - lines[i].length) / 2) | 0;
+      Put(x, top + i, lines[i].slice(0, n), Scale(cols[i], fade), 0);
+      if (n < lines[i].length) Put(x + n, top + i, NOISE[rnd(NOISE.length)], Scale(WHITE, fade), 0);
+    }
+  };
+}
+const GoodbyeScene = () => TypeOutScene(["THE ABYSS REMAINS CLOSED.", "", "...for now."], [RED, 0, DIM], 1.4);
+
+// ---------- renderer: block cells go through a 130x84 image, text cells are drawn on top ----------
+const canvas = document.getElementById("screen"), ctx = canvas.getContext("2d");
+const small = document.createElement("canvas"), sctx = small.getContext("2d");
+let img, buf;
+function resize() {
+  const dpr = devicePixelRatio || 1;
+  // console cells are 1:2, so the width in cells follows the window's aspect; 60 keeps the title box on screen
+  const w = Math.max(60, Math.round(H * 2 * innerWidth / innerHeight));
+  if (w !== W) {
+    W = PW = w;
+    ch = new Array(W * H).fill(" "); fg = new Int32Array(W * H); bg = new Int32Array(W * H);
+    small.width = PW; small.height = PH;
+    img = sctx.createImageData(PW, PH); buf = new Uint32Array(img.data.buffer);
+  }
+  canvas.style.width = innerWidth + "px"; canvas.style.height = innerHeight + "px";
+  canvas.width = Math.round(innerWidth * dpr); canvas.height = Math.round(innerHeight * dpr);
+}
+addEventListener("resize", resize); resize();
+const abgr = c => 0xFF000000 | ((c & 255) << 16) | (c & 0xFF00) | ((c >> 16) & 255);
+
+function render() {
+  const text = [];
+  for (let y = 0; y < H; y++)
+    for (let x = 0; x < W; x++) {
+      const i = y * W + x, c = ch[i];
+      let top = Grade(bg[i]), bot = top;
+      if (c === "▀") top = Grade(fg[i]);
+      else if (c === "█") top = bot = Grade(fg[i]);
+      else if (c !== " ") text.push(i);
+      buf[(2 * y) * PW + x] = abgr(top); buf[(2 * y + 1) * PW + x] = abgr(bot);
+    }
+  sctx.putImageData(img, 0, 0);
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(small, 0, 0, canvas.width, canvas.height);
+  const cw = canvas.width / W, chh = canvas.height / H;
+  ctx.font = Math.round(chh * 0.78) + "px Consolas, 'Cascadia Mono', 'Courier New', monospace";
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  for (const i of text) {
+    const g = Grade(fg[i]);
+    ctx.fillStyle = "#" + g.toString(16).padStart(6, "0");
+    ctx.fillText(ch[i], (i % W + 0.5) * cw, (Math.floor(i / W) + 0.55) * chh);
+  }
+}
+
+// ---------- main loop ----------
+let scene = IntroScene(), sceneStart = performance.now(), last = sceneStart;
+function frame(now) {
+  const dt = Math.max(0.001, Math.min(0.1, (now - last) / 1000)); last = now;
+  const next = scene((now - sceneStart) / 1000, dt);
+  if (next) { scene = next; sceneStart = now; scene(0, dt); }
+  render();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
