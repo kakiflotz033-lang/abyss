@@ -1,6 +1,7 @@
 # ABYSS - an eye that follows your mouse. Run it from any Windows CMD with:
 #   powershell -c "irm <raw url of this file> | iex"
 $abyss = {
+    Write-Host ''; Write-Host '  summoning the abyss...' -ForegroundColor DarkRed # compiling takes a few seconds
     if (-not ('Abyss' -as [type])) { Add-Type -IgnoreWarnings -TypeDefinition @'
 // ABYSS - a cursor-tracking eye for the Windows console.
 // Build: C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /optimize /codepage:65001 ABYSS.cs
